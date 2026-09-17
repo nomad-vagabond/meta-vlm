@@ -24,6 +24,12 @@ The pipeline has three stages:
 3. **Export** — write the results out as CSVs and, optionally, bundle the
    normalized tables into Excel workbooks for inspection or downstream use.
 
+The normalized tables are also published as reusable spline surfaces on
+[SplineCloud](https://splinecloud.com/repository/nomad-vagabond/meta-vlm/),
+so the fitted metamodels can be loaded and evaluated directly, without
+re-running any of the pipeline stages — see
+[Reusing meta-models from SplineCloud](#reusing-meta-models-from-splinecloud).
+
 ## Contents
 
 | File | Purpose |
@@ -33,6 +39,7 @@ The pipeline has three stages:
 | [`normalize_coefficients.py`](normalize_coefficients.py) | Fits the normalization models that collapse a wing's `Cl(α)`/`Cd(α)`/`Γ(α)` spanwise sweep data into dimensionless, angle-of-attack-independent coefficients, for both symmetric and cambered airfoils. |
 | [`export_coeff_spreadsheets.py`](export_coeff_spreadsheets.py) | Bundles the normalized coefficient CSVs into Excel workbooks — one workbook per (airfoil, aspect ratio), one sheet per taper ratio. |
 | [`Normalize Coefficients.ipynb`](Normalize%20Coefficients.ipynb) | Notebook containing the derivation, exploration, and validation plots behind the normalization models implemented in `normalize_coefficients.py`. |
+| [`Test Meta Models.ipynb`](Test%20Meta%20Models.ipynb) | Loads the published SplineCloud metamodels, reconstructs `Cl`/`Cd` spanwise distributions from them, and validates the predictions against both the training data and held-out (AR, TR) combinations. |
 
 ## How it fits together
 
@@ -64,6 +71,8 @@ pip install aerosandbox matplotlib pandas numpy scipy openpyxl
 - `matplotlib` — spanwise distribution, panel-mesh, and velocity-field plots
 - `openpyxl` — Excel workbook export
 - `plotly` (optional) — interactive 3D panel-mesh viewer via `WingAnalysis.show_panels_plotly()`
+- [`splinecloud-scipy`](https://pypi.org/project/splinecloud-scipy/) (optional) — only needed to reuse the
+  published metamodels, see [Reusing meta-models from SplineCloud](#reusing-meta-models-from-splinecloud)
 
 ## Usage
 
@@ -134,6 +143,67 @@ export_normalized_spreadsheets("naca2412")
 Running `export_coeff_spreadsheets.py` directly does this for both
 `naca2412` and `naca0009`, producing one `.xlsx` workbook per aspect ratio
 (one sheet per taper ratio found on disk).
+
+### 5. Reuse published meta-models from SplineCloud
+
+Once a metamodel has been fit, its normalized tables can be published to
+[SplineCloud](https://splinecloud.com/repository/nomad-vagabond/meta-vlm/)
+as 2D spline surfaces — one per aspect ratio, each parameterized over
+`(eta, TR)` — and lofted into a single 3D spline volume over
+`(eta, TR, AR)`. That turns a one-off fit into a small, versioned model that
+anyone can load and evaluate directly, without re-running the VLM pipeline.
+
+![Normalized coefficient surfaces published to SplineCloud](img/2Dmodels.png)
+
+*The six 2D spline surfaces (`cla*`, `cdi*`, `k_alpha`, `alpha_zero_lift`,
+`alpha_min_drag`, `cd_min`) behind the cambered-airfoil (NACA 2412)
+metamodel, as published on SplineCloud.*
+
+```bash
+pip install splinecloud-scipy
+```
+
+```python
+import numpy as np
+from splinecloud_scipy import load_spline_surface, LoftedSplineVolume
+
+AR_values = [6, 8, 10, 12]
+
+# one normalized-cla surface per aspect ratio, published on SplineCloud
+cla_norm_surfaces = {
+    "AR=6":  "srf_8E0ui4ABe5st",
+    "AR=8":  "srf_IA936WqOzbyy",
+    "AR=10": "srf_8ee5vCk1WlMM",
+    "AR=12": "srf_cPn2USXrFGJ8",
+}
+cla_norm = LoftedSplineVolume(list(cla_norm_surfaces.values()), AR_values)  # (eta, TR, AR) -> cla*
+
+# scalar correction models used to undo the sin(alpha)/cos(alpha) normalization
+k_alpha = load_spline_surface("srf_HlJGtB8WtDpM")  # (TR, AR) -> k_alpha
+alpha_zero_lift = LoftedSplineVolume([
+    "srf_NBNdYKZn8GtU", "srf_QA10Lzf50Ui8", "srf_xLIvj9wdyue1", "srf_drsjDl6Fej7p",
+], AR_values)  # (eta, TR, AR) -> alpha_zero_lift [deg]
+
+def predict_cla(alpha_deg, eta, TR, AR):
+    """Reconstruct the spanwise Cl(eta) of a NACA 2412 wing from the published metamodel."""
+    alpha_0 = alpha_zero_lift.eval(eta, TR, AR, extrapolate=True)
+    ka = k_alpha.eval(TR, AR, extrapolate=True)
+    cla_n = cla_norm.eval(eta, TR, AR, extrapolate=True)
+
+    sin_alpha_cam = np.sin(np.radians(alpha_deg - alpha_0))
+    cos_alpha = np.cos(np.radians(alpha_deg))
+    return cla_n * 2 * np.pi * sin_alpha_cam / np.sqrt(2 / (1 + ka * cos_alpha))
+
+# spanwise Cl for an AR=9, TR=0.3 wing at alpha=6deg — AR and TR fall between
+# the surfaces used to build the meta-model, so this is an interpolated prediction
+etas = np.linspace(0.05, 0.95, 10)
+cl_pred = [predict_cla(6.0, eta, 0.3, 9) for eta in etas]
+```
+
+`Cd` is reconstructed the same way, from `cdi_norm`, `alpha_min_drag`, and
+`cdi_min` surfaces instead. See [`Test Meta Models.ipynb`](Test%20Meta%20Models.ipynb)
+for the full lift and drag reconstruction, plus validation against both the
+training data and held-out (AR, TR) test cases.
 
 ## Output layout
 
