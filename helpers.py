@@ -5,8 +5,6 @@ import logging
 
 import requests
 
-from splinecloud_scipy import load_subset, load_spline, load_spline_surface
-
 logger = logging.getLogger(__name__)
 
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}

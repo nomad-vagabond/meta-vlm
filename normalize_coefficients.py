@@ -1,8 +1,16 @@
 """
-Normalize spanwise VLM aerodynamic coefficients (cla, clg, cdi) against
-angle of attack, for symmetric and cambered airfoils.
+Normalize spanwise VLM aerodynamic coefficients (clg, cdi) against angle
+of attack, for symmetric and cambered airfoils, and restore cla from them.
 
-Ported from "Normalize Coefficients.ipynb" (sections 1-3, excluding the
+cla needs no normalization model of its own: in the VLM it is related to
+clg and cdi analytically,
+
+    cla = clg - cdi * tan(alpha)
+
+(exact for a symmetric airfoil, whose vortex lattice is planar; accurate
+to ~0.2% of max cla for a cambered one). See `restore_coefficients`.
+
+Ported from "Normalize Coefficients-V2.ipynb" (sections 1-4, excluding the
 experimental 3.8 "Cd_min = 0" model). See the notebook for the derivation
 of the normalization models and validation plots.
 
@@ -163,64 +171,6 @@ def _alpha_column(tables, alpha_deg):
 # 2. Normalizing coefficients
 # -----------------------------------------------------------------------
 
-def _normalize_cla_all_alphas(cl_table, alpha_values, alpha_zero_lift, k_alpha):
-    """
-    Trial-normalize cla(eta, alpha) across all swept alphas for a given
-    k_alpha; used by `find_optimal_k_alpha`'s objective only (final
-    output uses `normalize_symmetric`/`normalize_cambered` instead).
-
-    `alpha_zero_lift` may be a scalar (symmetric airfoil, uniform across
-    eta) or a per-eta array (cambered airfoil's alpha_zero_lift_circ(eta)).
-    Columns landing on (or very near) the shifted zero-lift angle are
-    masked out to avoid dividing by ~0.
-    """
-    alpha_zero_lift = np.broadcast_to(alpha_zero_lift, len(cl_table)).astype(float)
-    norm_table = pd.DataFrame(index=cl_table.index)
-    for col, alpha_deg in alpha_values.items():
-        cl_vals = cl_table[col].to_numpy(dtype=float)
-        sin_alpha = np.sin(np.radians(alpha_deg - alpha_zero_lift))
-        cos_alpha = np.cos(np.radians(alpha_deg))
-        with np.errstate(divide="ignore", invalid="ignore"):
-            values = (cl_vals / (2 * pi * sin_alpha)) * np.sqrt(2 / (1 + k_alpha * cos_alpha))
-        norm_table[col] = np.where(np.abs(sin_alpha) > 1e-6, values, np.nan)
-
-    return norm_table
-
-
-def find_optimal_k_alpha(cl_table, alpha_values, alpha_zero_lift, k_bounds=(0.0, 20.0)):
-    """
-    Fit the k_alpha constant of the finite-wing cl_a normalization model
-    by minimizing the median-relative spread of the normalized
-    cl_a(eta)* curves across all swept angles of attack, fit directly
-    against `cl_table` alone (no separate reference airfoil needed).
-
-    Parameters
-    ----------
-    cl_table : pd.DataFrame
-        The airfoil's own cl(eta, alpha) sweep table (`WingCoeffTables.cl_table`).
-    alpha_values : dict
-        As returned in `WingCoeffTables.alpha_values` for `cl_table`.
-    alpha_zero_lift : float or np.ndarray
-        Zero-lift angle of attack [deg]: a single scalar for a symmetric
-        airfoil (0 by construction), or the per-eta alpha_zero_lift_circ(eta)
-        array (from `fit_alpha_zero_lift`) for a cambered airfoil.
-    k_bounds : tuple of float
-        Search bounds for k_alpha.
-
-    Returns
-    -------
-    k_alpha : float
-    """
-    def objective(k_alpha):
-        norm_table = _normalize_cla_all_alphas(cl_table, alpha_values, alpha_zero_lift, k_alpha)
-        row_median = norm_table.median(axis=1, skipna=True)
-        rel_dev = norm_table.sub(row_median, axis=0).abs().div(row_median.abs(), axis=0)
-        return np.nanmean(rel_dev.values)
-
-    result = minimize_scalar(objective, bounds=k_bounds, method="bounded", options={"xatol": 1e-6})
-    return round(result.x, 2)
-
-
 def _find_zero_lift(alphas, coeff_row, poly_func, popt):
     sign = np.sign(coeff_row)
     cross_idx = np.where(np.diff(sign) > 0)[0]
@@ -349,52 +299,46 @@ def fit_alpha_min_drag(cd_table, alphas, r2_threshold=DEFAULT_R2_THRESHOLD):
     return alpha_min_drag, cd_min
 
 
-def normalize_symmetric(tables, alpha_zero_lift, k_alpha, alpha_deg=DEFAULT_ALPHA_DEG):
+def normalize_symmetric(tables, alpha_deg=DEFAULT_ALPHA_DEG):
     """
-    Normalize cla*(eta), clg*(eta), cdi*(eta) for a symmetric airfoil at
-    a single angle of attack `alpha_deg` (must be one of the swept alpha
-    columns in `tables`).
+    Normalize clg*(eta), cdi*(eta) for a symmetric airfoil at a single
+    angle of attack `alpha_deg` (must be one of the swept alpha columns
+    in `tables`).
 
-    Assumes zero minimum drag at zero lift (cd_min=0, alpha_min_drag=0),
-    valid by symmetry.
+    Assumes zero lift and zero minimum drag at zero angle of attack
+    (alpha_zero_lift=0, cd_min=0, alpha_min_drag=0), valid by symmetry.
 
     In addition to the normalized coefficients, the returned table
     carries alpha_zero_lift(eta), alpha_min_drag(eta) and cd_min(eta) —
-    constant across eta here, but included so the output has the same
-    shape as `normalize_cambered`'s — needed to restore cla, clg, cdi
-    from cla*, clg*, cdi* (together with k_alpha, stored separately by
-    `export_k_alpha`).
+    constant (zero) across eta here, but included so the output has the
+    same shape as `normalize_cambered`'s — needed to restore clg, cdi
+    and cla with `restore_coefficients`.
 
     Returns
     -------
     norm_df : pd.DataFrame
-        Indexed by eta, with columns "cla*", "clg*", "cdi*",
+        Indexed by eta, with columns "clg*", "cdi*",
         "alpha_zero_lift", "alpha_min_drag", "cd_min".
     """
-    if alpha_deg == int(alpha_zero_lift):
-        raise ValueError(
-            f"alpha_deg={alpha_deg} is the (near) zero-lift angle; normalization is singular there."
-        )
+    if alpha_deg == 0:
+        raise ValueError("alpha_deg=0 is the zero-lift angle; normalization is singular there.")
     col = _alpha_column(tables, alpha_deg)
 
     sin_alpha = np.sin(np.radians(alpha_deg))
     cos_alpha = np.cos(np.radians(alpha_deg))
 
-    cla = tables.cl_table[col].to_numpy(dtype=float)
     clg = tables.clg_table[col].to_numpy(dtype=float)
     cdi = tables.cd_table[col].to_numpy(dtype=float)
 
-    cla_star = (cla / (2 * pi * sin_alpha)) * np.sqrt(2 / (1 + k_alpha * cos_alpha))
     clg_star = clg / (2 * pi * sin_alpha)
     cdi_star = cdi / (cos_alpha * sin_alpha**2)
 
     n = len(tables.etas)
     return pd.DataFrame(
         {
-            "cla*": cla_star,
             "clg*": clg_star,
             "cdi*": cdi_star,
-            "alpha_zero_lift": np.full(n, alpha_zero_lift),
+            "alpha_zero_lift": np.zeros(n),
             "alpha_min_drag": np.zeros(n),
             "cd_min": np.zeros(n),
         },
@@ -402,11 +346,11 @@ def normalize_symmetric(tables, alpha_zero_lift, k_alpha, alpha_deg=DEFAULT_ALPH
     )
 
 
-def normalize_cambered(tables, k_alpha, alpha_deg=DEFAULT_ALPHA_DEG,
+def normalize_cambered(tables, alpha_deg=DEFAULT_ALPHA_DEG,
                         alpha_zero_lift_circ=None, alpha_min_drag=None, cd_min=None,
                         r2_threshold=DEFAULT_R2_THRESHOLD):
     """
-    Normalize cla*(eta), clg*(eta), cdi*(eta) for a cambered airfoil at a
+    Normalize clg*(eta), cdi*(eta) for a cambered airfoil at a
     single angle of attack `alpha_deg` (must be one of the swept alpha
     columns in `tables`).
 
@@ -418,14 +362,13 @@ def normalize_cambered(tables, k_alpha, alpha_deg=DEFAULT_ALPHA_DEG,
 
     In addition to the normalized coefficients, the returned table
     carries these per-eta alpha_zero_lift(eta), alpha_min_drag(eta) and
-    cd_min(eta) values — needed to restore cla, clg, cdi from cla*,
-    clg*, cdi* (together with k_alpha, stored separately by
-    `export_k_alpha`).
+    cd_min(eta) values — needed to restore clg, cdi and cla with
+    `restore_coefficients`.
 
     Returns
     -------
     norm_df : pd.DataFrame
-        Indexed by eta, with columns "cla*", "clg*", "cdi*",
+        Indexed by eta, with columns "clg*", "cdi*",
         "alpha_zero_lift", "alpha_min_drag", "cd_min".
     """
     col = _alpha_column(tables, alpha_deg)
@@ -436,14 +379,11 @@ def normalize_cambered(tables, k_alpha, alpha_deg=DEFAULT_ALPHA_DEG,
         alpha_min_drag, cd_min = fit_alpha_min_drag(tables.cd_table, tables.alphas, r2_threshold)
 
     sin_alpha = np.sin(np.radians(alpha_deg))
-    cos_alpha = np.cos(np.radians(alpha_deg))
     sin_alpha_shifted = np.sin(np.radians(alpha_deg - alpha_zero_lift_circ))
 
-    cla = tables.cl_table[col].to_numpy(dtype=float)
     clg = tables.clg_table[col].to_numpy(dtype=float)
     cdi = tables.cd_table[col].to_numpy(dtype=float)
 
-    cla_star = (cla / (2 * pi * sin_alpha_shifted)) * np.sqrt(2 / (1 + k_alpha * cos_alpha))
     clg_star = clg / (2 * pi * sin_alpha_shifted)
 
     cos_alpha_md = np.cos(np.radians(alpha_deg - alpha_min_drag))
@@ -452,7 +392,6 @@ def normalize_cambered(tables, k_alpha, alpha_deg=DEFAULT_ALPHA_DEG,
 
     return pd.DataFrame(
         {
-            "cla*": cla_star,
             "clg*": clg_star,
             "cdi*": cdi_star,
             "alpha_zero_lift": alpha_zero_lift_circ,
@@ -470,40 +409,61 @@ def normalize_wing_coefficients(
     r2_threshold=DEFAULT_R2_THRESHOLD,
 ):
     """
-    Load `airfoil_name`'s own VLM sweep and normalize cla*, clg*,
-    cdi*(eta) at `alpha_deg`. The normalization model — and whether
+    Load `airfoil_name`'s own VLM sweep and normalize clg*, cdi*(eta) at
+    `alpha_deg`. The normalization model — and whether
     alpha_zero_lift(eta)/alpha_min_drag(eta)/cd_min(eta) are fit at all,
     or assumed zero by symmetry — is chosen by parsing `airfoil_name`
-    (see `_is_symmetric_airfoil`). Every fit, including k_alpha, uses
-    only this airfoil's own sweep; no separate reference airfoil is
-    needed for either case.
+    (see `_is_symmetric_airfoil`). Every fit uses only this airfoil's
+    own sweep; no separate reference airfoil is needed for either case.
 
     Returns
     -------
     norm_df : pd.DataFrame
-        Indexed by eta, with columns "cla*", "clg*", "cdi*",
+        Indexed by eta, with columns "clg*", "cdi*",
         "alpha_zero_lift", "alpha_min_drag", "cd_min".
-    k_alpha : float
-        Store separately with `export_k_alpha` (it's a per-wing scalar,
-        not a per-eta value).
     """
     tables = load_wing_coeff_tables(
         airfoil_name, aspect_ratio, taper_ratio, sweep_c4_deg, vlm_dir, low_drop_ind, high_drop_ind
     )
 
     if _is_symmetric_airfoil(airfoil_name):
-        alpha_zero_lift = 0.0
-        k_alpha = find_optimal_k_alpha(tables.cl_table, tables.alpha_values, alpha_zero_lift)
-        norm_df = normalize_symmetric(tables, alpha_zero_lift, k_alpha, alpha_deg)
-    else:
-        alpha_zero_lift_circ = fit_alpha_zero_lift(tables.clg_table, tables.alphas, r2_threshold)
-        k_alpha = find_optimal_k_alpha(tables.cl_table, tables.alpha_values, alpha_zero_lift_circ)
-        alpha_min_drag, cd_min = fit_alpha_min_drag(tables.cd_table, tables.alphas, r2_threshold)
-        norm_df = normalize_cambered(
-            tables, k_alpha, alpha_deg, alpha_zero_lift_circ, alpha_min_drag, cd_min, r2_threshold
-        )
+        return normalize_symmetric(tables, alpha_deg)
 
-    return norm_df, k_alpha
+    alpha_zero_lift_circ = fit_alpha_zero_lift(tables.clg_table, tables.alphas, r2_threshold)
+    alpha_min_drag, cd_min = fit_alpha_min_drag(tables.cd_table, tables.alphas, r2_threshold)
+    return normalize_cambered(
+        tables, alpha_deg, alpha_zero_lift_circ, alpha_min_drag, cd_min, r2_threshold
+    )
+
+
+def restore_coefficients(norm_df, alpha_deg):
+    """
+    Restore clg, cdi and cla at angle of attack `alpha_deg` from a
+    normalized-coefficient table (as returned by `normalize_symmetric` /
+    `normalize_cambered`, or read back from its exported CSV):
+
+        clg = 2*pi * clg* * sin(alpha - alpha_zero_lift)
+        cdi = cd_min + cdi* * cos(alpha - alpha_min_drag) * (sin(alpha) - sin(alpha_min_drag))**2
+        cla = clg - cdi * tan(alpha)
+
+    For a symmetric airfoil (alpha_zero_lift = alpha_min_drag = cd_min = 0)
+    this reduces to cla = 2*pi * clg* * sin(alpha) - cdi* * sin(alpha)**3.
+
+    Returns
+    -------
+    restored : pd.DataFrame
+        Indexed by eta, with columns "clg", "cdi", "cla".
+    """
+    alpha = np.radians(alpha_deg)
+    alpha_0 = np.radians(norm_df["alpha_zero_lift"].to_numpy(dtype=float))
+    alpha_md = np.radians(norm_df["alpha_min_drag"].to_numpy(dtype=float))
+    cd_min = norm_df["cd_min"].to_numpy(dtype=float)
+
+    clg = 2 * pi * norm_df["clg*"].to_numpy(dtype=float) * np.sin(alpha - alpha_0)
+    cdi = cd_min + norm_df["cdi*"].to_numpy(dtype=float) * np.cos(alpha - alpha_md) * (np.sin(alpha) - np.sin(alpha_md)) ** 2
+    cla = clg - cdi * np.tan(alpha)
+
+    return pd.DataFrame({"clg": clg, "cdi": cdi, "cla": cla}, index=norm_df.index)
 
 
 # -----------------------------------------------------------------------
@@ -515,10 +475,9 @@ def export_normalized_coefficients(norm_df, airfoil_name, aspect_ratio, taper_ra
     """
     Export a normalized-coefficient DataFrame (as returned by
     `normalize_symmetric` / `normalize_cambered` and friends) to a CSV
-    file, indexed by eta with columns "cla*", "clg*", "cdi*",
-    "alpha_zero_lift", "alpha_min_drag", "cd_min" — everything needed to
-    restore cla, clg, cdi except k_alpha, which is a per-wing scalar
-    stored separately by `export_k_alpha`.
+    file, indexed by eta with columns "clg*", "cdi*", "alpha_zero_lift",
+    "alpha_min_drag", "cd_min" — everything `restore_coefficients` needs
+    to restore clg, cdi and cla.
 
     Files are grouped under `output_dir` by [airfoil name] -> [aspect
     ratio] -> [taper ratio], matching the vlm exports, e.g.
@@ -558,45 +517,6 @@ def export_normalized_coefficients(norm_df, airfoil_name, aspect_ratio, taper_ra
     return out_path
 
 
-def export_k_alpha(k_alpha, airfoil_name, aspect_ratio, taper_ratio, output_dir=OUTPUT_DIR):
-    """
-    Upsert a wing's k_alpha constant into a per-(airfoil, aspect ratio)
-    table indexed by taper ratio, one level up from the per-taper-ratio
-    directory used by `export_normalized_coefficients`, e.g.
-    "naca2412/AR=8/naca2412_AR=8_k_alpha.csv". Running normalization for
-    several taper ratios accumulates one row each into the same file;
-    re-running for a taper ratio already present replaces its row.
-
-    Parameters
-    ----------
-    k_alpha : float
-    airfoil_name : str
-    aspect_ratio, taper_ratio : float
-    output_dir : str or Path
-        Root directory to write into (created if it doesn't exist).
-
-    Returns
-    -------
-    out_path : Path
-        Path to the written CSV file.
-    """
-    ar_dir = Path(output_dir) / airfoil_name / f"AR={aspect_ratio:g}"
-    ar_dir.mkdir(parents=True, exist_ok=True)
-    out_path = ar_dir / f"{airfoil_name}_AR={aspect_ratio:g}_k_alpha.csv"
-
-    if out_path.exists():
-        table = pd.read_csv(out_path).set_index("TR")
-    else:
-        table = pd.DataFrame(columns=["k_alpha"])
-        table.index.name = "TR"
-
-    table.loc[taper_ratio, "k_alpha"] = k_alpha
-    table = table.sort_index()
-    table.to_csv(out_path, float_format="%.6f")
-
-    return out_path
-
-
 if __name__ == "__main__":
 
     AIRFOILS = ["naca2412", "naca0009"]  # each processed independently, from its own VLM sweep
@@ -604,9 +524,7 @@ if __name__ == "__main__":
     ALPHA_DEG = 6
 
     for airfoil in AIRFOILS:
-        norm_df, k_alpha = normalize_wing_coefficients(airfoil, AR, TR, SW, alpha_deg=ALPHA_DEG)
+        norm_df = normalize_wing_coefficients(airfoil, AR, TR, SW, alpha_deg=ALPHA_DEG)
         out_path = export_normalized_coefficients(norm_df, airfoil, AR, TR, SW, ALPHA_DEG)
-        k_alpha_path = export_k_alpha(k_alpha, airfoil, AR, TR)
 
         print(f"[{airfoil}] normalized coefficients exported to {out_path}")
-        print(f"[{airfoil}] k_alpha exported to {k_alpha_path}")

@@ -1,13 +1,12 @@
 """
-Bundle normalized spanwise coefficient tables (cla*, clg*, cdi*, plus the
+Bundle normalized spanwise coefficient tables (clg*, cdi*, plus the
 alpha_zero_lift/alpha_min_drag/cd_min fits needed to restore them) into
 Excel workbooks: one workbook per (airfoil, aspect ratio), with one sheet
 per taper ratio.
 
 Reads from, and writes into, the output/meta/{airfoil}/AR={AR}/TR={TR}/
 layout written by ``normalize_coefficients.export_normalized_coefficients()``
--- each workbook lands alongside the per-TR CSVs and k_alpha table it was
-built from.
+-- each workbook lands alongside the per-TR CSVs it was built from.
 
 Requirements:
     pip install pandas openpyxl
@@ -54,10 +53,10 @@ def export_normalized_spreadsheets(airfoil_name, meta_dir=META_DIR):
     sheet per taper ratio found on disk.
 
     Sheets are named "TR={value}" and hold the normalized-coefficient
-    table (columns "cla*", "clg*", "cdi*", "alpha_zero_lift",
+    table (columns "clg*", "cdi*", "alpha_zero_lift",
     "alpha_min_drag", "cd_min", indexed by eta) as-is. Workbooks are
     placed at `meta_dir/{airfoil_name}/AR={AR}/{airfoil_name}_AR{AR}_norm.xlsx`,
-    alongside the per-TR CSVs and k_alpha table they were built from.
+    alongside the per-TR CSVs they were built from.
 
     Parameters
     ----------
