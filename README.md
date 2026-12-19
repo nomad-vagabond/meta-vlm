@@ -52,6 +52,7 @@ and evaluated directly, without re-running any of the pipeline stages — see
 | [`export_coeff_spreadsheets.py`](export_coeff_spreadsheets.py) | Bundles the normalized coefficient CSVs into Excel workbooks — one workbook per (airfoil, aspect ratio), one sheet per taper ratio. |
 | [`Normalize Coefficients.ipynb`](Normalize%20Coefficients.ipynb) | Notebook containing the derivation, exploration, and validation plots behind the normalization models implemented in `normalize_coefficients.py`, including the restoration of `cla` from `clg` and `cdi`. |
 | [`Test Meta Models.ipynb`](Test%20Meta%20Models.ipynb) | Loads the published SplineCloud metamodels, reconstructs `cla`/`cdi` spanwise distributions from them, and validates the predictions against both the training data and held-out (AR, TR) combinations. |
+| [`Viscous Correction.ipynb`](Viscous%20Correction.ipynb) | Combines the published metamodels with XFOIL polars of the airfoil to account for viscosity at a given root chord and flight speed, and compares the viscous spanwise lift and total drag of several wings with the inviscid VLM `cla`/`cdi`. The methodology is described in [`docs/viscous_coupling.md`](docs/viscous_coupling.md). |
 
 ## How it fits together
 
@@ -172,9 +173,11 @@ anyone can load and evaluate directly, without re-running the VLM pipeline.
 ![Normalized coefficient spline volumes published to SplineCloud](img/3Dmodels.png)
 
 *The five spline volumes over `(eta, TR, AR)` behind the cambered-airfoil
-(NACA 2412) metamodel — `cdi*`, `clg*`, `alpha_zero_lift`, `alpha_min_drag`
-and `cd_min` — as published on SplineCloud, shown as `(eta, TR)` slices at
-AR=9. `cla` is restored from them analytically.*
+(NACA 2412) metamodel, as published on SplineCloud, shown as `(eta, TR)`
+slices at AR=9: `cdi*` and `clg*` are built from the symmetric airfoil
+(NACA 0009) and reused through de-cambering, while `alpha_zero_lift`,
+`alpha_min_drag` and `cd_min` come from NACA 2412. `cla` is restored from
+them analytically.*
 
 ```bash
 pip install splinecloud
@@ -211,7 +214,9 @@ clg_pred, cdi_pred, cla_pred = predict(6.0, etas, 0.3, 9)
 
 See [`Test Meta Models.ipynb`](Test%20Meta%20Models.ipynb) for the full lift
 and drag reconstruction, plus validation against both the training data and
-held-out (AR, TR) test cases.
+held-out (AR, TR) test cases. To add viscous effects (profile drag, Reynolds
+number, nonlinear lift) for a wing of a given size and speed, see
+[`Viscous Correction.ipynb`](Viscous%20Correction.ipynb).
 
 ## Output layout
 
